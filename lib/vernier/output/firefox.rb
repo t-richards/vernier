@@ -311,8 +311,14 @@ module Vernier
           @started_at, @stopped_at = started_at, stopped_at
 
           @stack_table_hash = @stack_table.to_h
-          names = @stack_table_hash[:func_table].fetch(:name)
-          filenames = @stack_table_hash[:func_table].fetch(:filename)
+
+          # Get func-level data (indexed by func)
+          func_names = @stack_table_hash[:func_table].fetch(:name)
+          func_filenames = @stack_table_hash[:func_table].fetch(:filename)
+
+          # Get frame-level data (indexed by frame)
+          frame_func_indices = @stack_table_hash[:frame_table].fetch(:func)
+          frame_lines = @stack_table_hash[:frame_table].fetch(:line)
 
           stacks_size = @stack_table.stack_count
           @categorized_stacks = Hash.new do |h, k|
@@ -320,15 +326,23 @@ module Vernier
           end
 
           @strings = Hash.new { |h, k| h[k] = h.size }
-          @func_names = names.map do |name|
-            @strings[name]
+
+          # Build func data indexed by FRAME (not by func)
+          # This makes each (function, line) pair a separate "func" entry
+          # so that funcTable.lineNumber shows the execution line
+          @func_names = frame_func_indices.map do |func_idx|
+            @strings[func_names[func_idx]]
           end
 
-          @filenames = filter_filenames(filenames).map do |filename|
+          frame_filenames = frame_func_indices.map { |func_idx| func_filenames[func_idx] }
+          @filenames = filter_filenames(frame_filenames).map do |filename|
             @strings[filename]
           end
 
-          func_implementations = filenames.map do |filename|
+          # Store frame lines for use in func_table
+          @frame_lines = frame_lines
+
+          @frame_implementations = frame_filenames.map do |filename|
             # Must match strings in `src/profile-logic/profile-data.js`
             # inside the firefox profiler. See `getFriendlyStackTypeName`
             if filename == "<cfunc>"
@@ -338,22 +352,13 @@ module Vernier
               nil
             end
           end
-          @frame_implementations = @stack_table_hash[:frame_table].fetch(:func).map do |func_idx|
-            func_implementations[func_idx]
-          end
 
-          func_categories, func_subcategories = [], []
-          filenames.each do |filename|
+          @frame_categories = []
+          @frame_subcategories = []
+          frame_filenames.each do |filename|
             category, subcategory = categorize_filename(filename)
-            func_categories << category
-            func_subcategories << subcategory
-          end
-
-          @frame_categories = @stack_table_hash[:frame_table].fetch(:func).map do |func_idx|
-            func_categories[func_idx]
-          end
-          @frame_subcategories = @stack_table_hash[:frame_table].fetch(:func).map do |func_idx|
-            func_subcategories[func_idx]
+            @frame_categories << category
+            @frame_subcategories << subcategory
           end
         end
 
@@ -543,17 +548,19 @@ module Vernier
         end
 
         def frame_table
-          funcs = @stack_table_hash[:frame_table].fetch(:func)
           lines = @stack_table_hash[:frame_table].fetch(:line)
-          raise unless lines.size == funcs.size
 
-          size = funcs.size
+          size = lines.size
           none = [nil] * size
           default = [0] * size
           unidentified = [-1] * size
 
           categories = @frame_categories.map(&:idx)
           subcategories = @frame_subcategories
+
+          # Since funcTable is now indexed by frame (each frame is its own "func"),
+          # use identity mapping: frame i -> func i
+          funcs = (0...size).to_a
 
           {
             address: unidentified,
@@ -575,7 +582,10 @@ module Vernier
 
           cfunc_idx = @strings["<cfunc>"]
           is_js = @filenames.map { |fn| fn != cfunc_idx }
-          line_numbers = @stack_table_hash[:func_table].fetch(:first_line).map.with_index do |line, i|
+
+          # Use execution line (from frame) instead of definition line (first_line)
+          # This makes funcTable.lineNumber show the call site, not where the function is defined
+          line_numbers = @frame_lines.map.with_index do |line, i|
             if is_js[i] || line != 0
               line
             else
